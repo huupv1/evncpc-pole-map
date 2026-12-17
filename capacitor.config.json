@@ -1,0 +1,13 @@
+{
+  "appId": "vn.evncpc.polefinder",
+  "appName": "Cột điện EVNCPC",
+  "webDir": "www",
+  "android": {
+    "adjustMarginsForEdgeToEdge": "auto"
+  },
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": false
+    }
+  }
+}
