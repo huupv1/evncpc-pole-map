@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Tra cứu cột điện EVNCPC</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0f172a; overflow: hidden;
+    }
+
+    #app {
+      display: flex; flex-direction: column; width: 100%; height: 100%;
+      padding-top: env(safe-area-inset-top);
+      padding-bottom: env(safe-area-inset-bottom);
+    }
+
+    /* Thanh điều khiển trên cùng */
+    .top-panel {
+      background: #ffffff;
+      padding: 8px 10px;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+      z-index: 1000;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .row input[type="text"],
+    .row input[type="number"],
+    .row select {
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      padding: 7px 8px;
+      font-size: 13px;
+      background: #f8fafc;
+      color: #0f172a;
+      outline: none;
+    }
+
+    .row input:focus, .row select:focus {
+      border-color: #1565c0;
+      background: #ffffff;
+    }
+
+    #coordInput { flex: 1; min-width: 0; }
+    #radiusInput { width: 72px; text-align: center; }
+
+    .btn {
+      border: none;
+      border-radius: 6px;
+      padding: 8px 12px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+    }
+
+    .btn-primary { background: #1565c0; color: #ffffff; }
+    .btn-primary:active { background: #0d47a1; }
+    .btn-primary:disabled { background: #94a3b8; }
+
+    .btn-secondary { background: #e2e8f0; color: #1e293b; padding: 6px 10px; font-size: 12px; }
+    .btn-secondary:active { background: #cbd5e1; }
+
+    .toggle-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 12px;
+      color: #1e293b;
+      margin-left: auto;
+      white-space: nowrap;
+    }
+
+    #statusBar {
+      font-size: 12px;
+      color: #334155;
+      line-height: 1.3;
+      min-height: 16px;
+    }
+    #statusBar.loading { color: #1565c0; font-weight: 600; }
+    #statusBar.success { color: #15803d; font-weight: 600; }
+    #statusBar.warn { color: #b45309; font-weight: 600; }
+    #statusBar.error { color: #dc2626; font-weight: 600; }
+
+    /* Khu vực bản đồ */
+    .map-wrap {
+      position: relative;
+      flex: 1;
+      width: 100%;
+    }
+    #map { width: 100%; height: 100%; }
+
+    /* Nút nổi GPS & Về tâm trên bản đồ */
+    .fab-group {
+      position: absolute;
+      right: 12px;
+      bottom: 24px;
+      z-index: 900;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .fab {
+      width: 46px;
+      height: 46px;
+      border-radius: 50%;
+      border: none;
+      background: #ffffff;
+      color: #0f172a;
+      box-shadow: 0 3px 10px rgba(0, 0, 0, 0.35);
+      font-size: 20px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+    .fab:active { transform: scale(0.94); background: #f1f5f9; }
+    .fab-gps { color: #1565c0; }
+
+    /* Nhãn tên cột nổi bật trên ảnh vệ tinh */
+    .pole-tooltip {
+      background: rgba(15, 23, 42, 0.82);
+      border: 1px solid #facc15;
+      color: #fef08a;
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 4px;
+      border-radius: 3px;
+      box-shadow: none;
+    }
+    .pole-tooltip::before { display: none; }
+
+    /* Thẻ thông tin cột điện khi chạm vào (Bottom Sheet) */
+    #poleCard {
+      position: absolute;
+      left: 10px;
+      right: 10px;
+      bottom: 12px;
+      z-index: 1000;
+      background: #ffffff;
+      border-radius: 12px;
+      padding: 12px 14px;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+      display: none;
+    }
+    #poleCard.show { display: block; }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
+    .card-title { font-size: 15px; font-weight: 700; color: #0f172a; }
+    .card-close {
+      border: none; background: #f1f5f9; color: #475569;
+      width: 28px; height: 28px; border-radius: 50%;
+      font-size: 16px; cursor: pointer;
+    }
+    .card-info {
+      font-size: 13px; color: #334155; line-height: 1.5; margin-bottom: 10px;
+    }
+    .card-actions {
+      display: flex; gap: 8px;
+    }
+    .card-actions a, .card-actions button {
+      flex: 1; text-decoration: none; text-align: center;
+      padding: 9px 10px; border-radius: 8px; font-size: 13px; font-weight: 600;
+    }
+    .btn-nav { background: #16a34a; color: #ffffff; }
+    .btn-copy { background: #e2e8f0; color: #0f172a; border: none; }
+
+    /* Icon tâm tìm kiếm */
+    .center-pin {
+      width: 22px; height: 22px;
+      border-radius: 50%;
+      background: #ef4444;
+      border: 3px solid #ffffff;
+      box-shadow: 0 0 8px rgba(0, 0, 0, 0.6);
+    }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div class="top-panel">
+      <div class="row">
+        <input id="coordInput" type="text" placeholder="Lat, Lon (VD: 16.046222, 108.207536)" />
+        <input id="radiusInput" type="number" min="50" max="20000" step="50" value="500" title="Bán kính (m)" />
+        <button id="btnSearch" class="btn btn-primary">Tìm</button>
+      </div>
+
+      <div class="row">
+        <select id="mapTypeSelect">
+          <option value="hybrid" selected>Google Kết hợp</option>
+          <option value="satellite">Google Vệ tinh</option>
+          <option value="roadmap">Google Maps</option>
+          <option value="osm">OpenStreetMap</option>
+        </select>
+
+        <button id="btnResetCenter" class="btn btn-secondary">Về tâm</button>
+
+        <label class="toggle-label">
+          <input id="chkShowLabels" type="checkbox" checked />
+          Hiện tên cột
+        </label>
+      </div>
+
+      <div id="statusBar">Chạm bản đồ để chọn tâm hoặc bấm 📍 để dùng GPS hiện tại.</div>
+    </div>
+
+    <div class="map-wrap">
+      <div id="map"></div>
+
+      <div class="fab-group">
+        <button id="btnGps" class="fab fab-gps" title="Vị trí GPS hiện tại & tìm cột">📍</button>
+      </div>
+
+      <div id="poleCard">
+        <div class="card-header">
+          <div id="cardTitle" class="card-title">Cột điện</div>
+          <button id="cardClose" class="card-close">✕</button>
+        </div>
+        <div id="cardInfo" class="card-info"></div>
+        <div class="card-actions">
+          <button id="btnCopyCoord" class="btn-copy">Copy tọa độ</button>
+          <a id="btnNavigate" class="btn-nav" href="#" target="_blank" rel="noopener noreferrer">Chỉ đường Google Maps</a>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
