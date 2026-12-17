@@ -1,0 +1,14 @@
+{
+  "name": "evncpc-pole-map",
+  "version": "1.0.0",
+  "description": "Tra cứu cột điện EVNCPC trên bản đồ vệ tinh cho Android",
+  "private": true,
+  "dependencies": {
+    "@capacitor/android": "^7.1.0",
+    "@capacitor/core": "^7.1.0",
+    "@capacitor/geolocation": "^7.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.1.0"
+  }
+}
