@@ -13,6 +13,12 @@ const API_HEADERS = {
   "Referer": "https://cskh.cpc.vn/"
 };
 
+const GEO_HEADERS = {
+  "Accept": "application/json",
+  "Accept-Language": "vi-VN,vi;q=0.9",
+  "User-Agent": "EVNCPC-PoleFinder/1.1 (Android)"
+};
+
 const TILE_LAYERS = {
   hybrid: {
     url: "https://mt0.google.com/vt/lyrs=y&hl=vi&x={x}&y={y}&z={z}&s=Ga",
@@ -33,7 +39,9 @@ const TILE_LAYERS = {
 };
 
 // DOM Elements
-const coordInput = document.getElementById("coordInput");
+const searchInput = document.getElementById("searchInput");
+const btnClearSearch = document.getElementById("btnClearSearch");
+const searchResults = document.getElementById("searchResults");
 const radiusInput = document.getElementById("radiusInput");
 const btnSearch = document.getElementById("btnSearch");
 const btnResetCenter = document.getElementById("btnResetCenter");
@@ -54,6 +62,8 @@ let currentCenter = { lat: DEFAULT_LAT, lon: DEFAULT_LON };
 let currentPoles = [];
 let selectedPole = null;
 let sessionWarmedUp = false;
+let searchDebounceTimer = null;
+let latestGeoReqId = 0;
 
 // Khởi tạo bản đồ Leaflet
 const map = L.map("map", { zoomControl: true }).setView([DEFAULT_LAT, DEFAULT_LON], 16);
@@ -86,13 +96,31 @@ let radiusCircle = L.circle([DEFAULT_LAT, DEFAULT_LON], {
 const poleLayerGroup = L.layerGroup().addTo(map);
 
 // Khởi tạo giá trị mặc định
-coordInput.value = `${DEFAULT_LAT.toFixed(6)}, ${DEFAULT_LON.toFixed(6)}`;
+searchInput.value = `${DEFAULT_LAT.toFixed(6)}, ${DEFAULT_LON.toFixed(6)}`;
 radiusInput.value = String(DEFAULT_RADIUS_M);
+updateClearButton();
 
-// --- Tiện ích toán học & tọa độ ---
+// --- Tiện ích chung ---
 function setStatus(msg, type = "") {
   statusBar.textContent = msg;
   statusBar.className = type;
+}
+
+function updateClearButton() {
+  btnClearSearch.classList.toggle("show", searchInput.value.trim().length > 0);
+}
+
+function hideSearchResults() {
+  searchResults.classList.remove("show");
+  searchResults.innerHTML = "";
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 function haversineM(lat1, lon1, lat2, lon2) {
@@ -120,23 +148,21 @@ function calculateBearing(lat1, lon1, lat2, lon2) {
   return ((Math.atan2(x, y) * 180) / Math.PI + 360) % 360;
 }
 
-function parseCoordinates(str) {
-  const parts = str.trim().split(/[,/\s]+/).filter(Boolean);
-  if (parts.length !== 2) {
-    throw new Error("Nhập đúng 2 giá trị Lat, Lon (VD: 16.046222, 108.207536).");
-  }
-  let lat = Number(parts[0]);
-  let lon = Number(parts[1]);
-  if (Number.isNaN(lat) || Number.isNaN(lon)) {
-    throw new Error("Tọa độ phải là số hợp lệ.");
-  }
+function tryParseCoordinates(str) {
+  const cleaned = str.trim();
+  const match = cleaned.match(/^(-?\d+(?:\.\d+)?)\s*[,/\s]+\s*(-?\d+(?:\.\d+)?)$/);
+  if (!match) return null;
+
+  let lat = Number(match[1]);
+  let lon = Number(match[2]);
+  if (Number.isNaN(lat) || Number.isNaN(lon)) return null;
+
   // Tự đảo nếu nhập ngược (Lon trước, Lat sau) trong phạm vi Việt Nam
   if (lat >= 100 && lat <= 112 && lon >= 7 && lon <= 25) {
     [lat, lon] = [lon, lat];
   }
-  if (lat < -90 || lat > 90 || lon < -180 || lon > 180) {
-    throw new Error("Tọa độ nằm ngoài phạm vi hợp lệ.");
-  }
+  if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
+
   return { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)) };
 }
 
@@ -159,7 +185,135 @@ function updateCenterVisual(lat, lon, radius, fitBounds = false) {
   }
 }
 
-// --- Gọi API EVNCPC qua CapacitorHttp (vượt CORS trên Android) ---
+// --- Tìm kiếm địa điểm (Nominatim + Dự phòng Photon) ---
+async function httpGetJson(url, headers = {}) {
+  const capHttp = window.Capacitor?.Plugins?.CapacitorHttp;
+  if (capHttp) {
+    const res = await capHttp.get({
+      url,
+      headers,
+      connectTimeout: 10000,
+      readTimeout: 10000
+    });
+    if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
+    return typeof res.data === "string" ? JSON.parse(res.data) : res.data;
+  }
+  const res = await fetch(url, { headers: { "Accept": "application/json" } });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return await res.json();
+}
+
+async function searchPlaces(query) {
+  const encoded = encodeURIComponent(query.trim());
+
+  // Ưu tiên 1: Nominatim (OpenStreetMap) - chính xác cao với địa chỉ tiếng Việt
+  try {
+    const nomUrl =
+      `https://nominatim.openstreetmap.org/search?format=jsonv2&q=${encoded}` +
+      `&countrycodes=vn&accept-language=vi&limit=6`;
+    const data = await httpGetJson(nomUrl, GEO_HEADERS);
+    if (Array.isArray(data) && data.length > 0) {
+      return data
+        .map((item) => {
+          const full = item.display_name || query;
+          const parts = full.split(",");
+          return {
+            title: (item.name || parts[0] || full).trim(),
+            subtitle: full,
+            lat: Number(item.lat),
+            lon: Number(item.lon)
+          };
+        })
+        .filter((p) => !Number.isNaN(p.lat) && !Number.isNaN(p.lon));
+    }
+  } catch (_) {
+    // Chuyển sang nguồn dự phòng bên dưới
+  }
+
+  // Ưu tiên 2: Photon (Komoot) - dự phòng khi Nominatim bận
+  try {
+    const photonUrl =
+      `https://photon.komoot.io/api/?q=${encoded}&limit=6` +
+      `&lat=${currentCenter.lat}&lon=${currentCenter.lon}`;
+    const data = await httpGetJson(photonUrl, { "Accept": "application/json" });
+    const features = Array.isArray(data?.features) ? data.features : [];
+    return features
+      .map((f) => {
+        const props = f.properties || {};
+        const coords = f.geometry?.coordinates || [];
+        const title = props.name || props.street || props.city || query;
+        const subParts = [props.street, props.district, props.city, props.state, props.country].filter(Boolean);
+        return {
+          title,
+          subtitle: subParts.length ? subParts.join(", ") : title,
+          lat: Number(coords[1]),
+          lon: Number(coords[0])
+        };
+      })
+      .filter((p) => !Number.isNaN(p.lat) && !Number.isNaN(p.lon));
+  } catch (_) {
+    return [];
+  }
+}
+
+function renderSearchSuggestions(places) {
+  searchResults.innerHTML = "";
+  if (!places.length) {
+    searchResults.innerHTML = '<div class="search-empty">Không tìm thấy địa điểm phù hợp.</div>';
+    searchResults.classList.add("show");
+    return;
+  }
+
+  for (const place of places) {
+    const div = document.createElement("div");
+    div.className = "search-item";
+    div.innerHTML =
+      `<div class="search-item-title">${escapeHtml(place.title)}</div>` +
+      `<div class="search-item-sub">${escapeHtml(place.subtitle)}</div>`;
+    div.addEventListener("click", () => {
+      hideSearchResults();
+      searchInput.blur();
+      const lat = Number(place.lat.toFixed(6));
+      const lon = Number(place.lon.toFixed(6));
+      searchInput.value = `${lat.toFixed(6)}, ${lon.toFixed(6)}`;
+      updateClearButton();
+      runSearchAt(lat, lon, place.title);
+    });
+    searchResults.appendChild(div);
+  }
+  searchResults.classList.add("show");
+}
+
+async function triggerPlaceSearch(query, autoPickSingle = false) {
+  const reqId = ++latestGeoReqId;
+  if (autoPickSingle) {
+    setStatus(`Đang tìm địa điểm "${query}"...`, "loading");
+  }
+  const places = await searchPlaces(query);
+  if (reqId !== latestGeoReqId) return;
+
+  if (autoPickSingle && places.length === 1) {
+    hideSearchResults();
+    const p = places[0];
+    const lat = Number(p.lat.toFixed(6));
+    const lon = Number(p.lon.toFixed(6));
+    searchInput.value = `${lat.toFixed(6)}, ${lon.toFixed(6)}`;
+    updateClearButton();
+    await runSearchAt(lat, lon, p.title);
+    return;
+  }
+
+  renderSearchSuggestions(places);
+  if (autoPickSingle) {
+    if (places.length > 1) {
+      setStatus(`Tìm thấy ${places.length} địa điểm. Chạm vào 1 kết quả trong danh sách.`, "success");
+    } else {
+      setStatus(`Không tìm thấy địa điểm "${query}". Thử thêm tên tỉnh/thành phố.`, "warn");
+    }
+  }
+}
+
+// --- Gọi API EVNCPC qua CapacitorHttp ---
 async function warmupSession(capHttp) {
   try {
     await capHttp.get({
@@ -169,9 +323,7 @@ async function warmupSession(capHttp) {
       readTimeout: 8000
     });
     sessionWarmedUp = true;
-  } catch (_) {
-    // Bỏ qua nếu trang chủ chậm, vẫn thử gọi API chính
-  }
+  } catch (_) {}
 }
 
 function extractPoleList(rawData) {
@@ -214,7 +366,6 @@ async function fetchPolesFromAPI(lat, lon, maxRadiusM, maxRetries = 3) {
         status = res.status;
         rawData = res.data;
       } else {
-        // Fallback nếu chạy thử trên trình duyệt máy tính
         const res = await fetch(API_URL, {
           method: "POST",
           headers: API_HEADERS,
@@ -279,7 +430,7 @@ async function fetchPolesFromAPI(lat, lon, maxRadiusM, maxRetries = 3) {
   throw new Error(lastError);
 }
 
-// --- Vẽ cột điện lên bản đồ (kích thước nhỏ gọn ~1/3 tâm) ---
+// --- Vẽ cột điện lên bản đồ ---
 function renderPoles() {
   poleLayerGroup.clearLayers();
   const showLabels = chkShowLabels.checked;
@@ -304,6 +455,7 @@ function renderPoles() {
 
     marker.on("click", (e) => {
       L.DomEvent.stopPropagation(e);
+      hideSearchResults();
       showPoleCard(p);
     });
 
@@ -326,24 +478,25 @@ function hidePoleCard() {
   selectedPole = null;
 }
 
-// --- Chức năng tìm kiếm chính ---
-async function runSearch() {
-  let lat, lon, radius;
+// --- Tìm kiếm cột điện theo tọa độ hoặc địa điểm ---
+async function runSearchAt(lat, lon, placeLabel = "") {
+  let radius;
   try {
-    ({ lat, lon } = parseCoordinates(coordInput.value));
     radius = getRadius();
   } catch (err) {
     setStatus(err.message, "error");
     return;
   }
 
-  coordInput.value = `${lat.toFixed(6)}, ${lon.toFixed(6)}`;
   hidePoleCard();
+  hideSearchResults();
   btnSearch.disabled = true;
   currentPoles = [];
   poleLayerGroup.clearLayers();
   updateCenterVisual(lat, lon, radius, true);
-  setStatus(`Đang tìm cột điện quanh (${lat}, ${lon}) trong ${radius}m...`, "loading");
+
+  const labelText = placeLabel ? `${placeLabel} (${lat}, ${lon})` : `(${lat}, ${lon})`;
+  setStatus(`Đang tìm cột điện quanh ${labelText} trong ${radius}m...`, "loading");
 
   try {
     const poles = await fetchPolesFromAPI(lat, lon, radius);
@@ -351,7 +504,7 @@ async function runSearch() {
     renderPoles();
 
     if (poles.length === 0) {
-      setStatus(`Không có cột điện nào trong bán kính ${radius}m.`, "warn");
+      setStatus(`Không có cột điện nào trong bán kính ${radius}m quanh ${placeLabel || `${lat}, ${lon}`}.`, "warn");
     } else {
       const nearest = poles[0];
       setStatus(
@@ -366,10 +519,29 @@ async function runSearch() {
   }
 }
 
+async function handleSearchSubmit() {
+  const raw = searchInput.value.trim();
+  if (!raw) {
+    setStatus("Vui lòng nhập tên địa điểm hoặc tọa độ (Lat, Lon).", "error");
+    return;
+  }
+
+  clearTimeout(searchDebounceTimer);
+  const coords = tryParseCoordinates(raw);
+  if (coords) {
+    searchInput.value = `${coords.lat.toFixed(6)}, ${coords.lon.toFixed(6)}`;
+    updateClearButton();
+    await runSearchAt(coords.lat, coords.lon);
+  } else {
+    await triggerPlaceSearch(raw, true);
+  }
+}
+
 // --- Định vị GPS hiện tại ---
 async function locateAndSearch() {
   setStatus("Đang lấy tọa độ GPS hiện tại...", "loading");
   hidePoleCard();
+  hideSearchResults();
 
   try {
     const capGeo = window.Capacitor?.Plugins?.Geolocation;
@@ -404,17 +576,46 @@ async function locateAndSearch() {
       return;
     }
 
-    coordInput.value = `${lat.toFixed(6)}, ${lon.toFixed(6)}`;
-    await runSearch();
+    const rLat = Number(lat.toFixed(6));
+    const rLon = Number(lon.toFixed(6));
+    searchInput.value = `${rLat.toFixed(6)}, ${rLon.toFixed(6)}`;
+    updateClearButton();
+    await runSearchAt(rLat, rLon, "Vị trí GPS");
   } catch (err) {
     setStatus(`Không lấy được GPS (hãy bật Vị trí trên điện thoại): ${err.message || err}`, "error");
   }
 }
 
 // --- Gắn sự kiện giao diện ---
-btnSearch.addEventListener("click", runSearch);
-coordInput.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") runSearch();
+btnSearch.addEventListener("click", handleSearchSubmit);
+
+searchInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    handleSearchSubmit();
+  }
+});
+
+searchInput.addEventListener("input", () => {
+  updateClearButton();
+  clearTimeout(searchDebounceTimer);
+  const val = searchInput.value.trim();
+
+  if (val.length < 3 || tryParseCoordinates(val)) {
+    hideSearchResults();
+    return;
+  }
+
+  searchDebounceTimer = setTimeout(() => {
+    triggerPlaceSearch(val, false);
+  }, 450);
+});
+
+btnClearSearch.addEventListener("click", () => {
+  searchInput.value = "";
+  updateClearButton();
+  hideSearchResults();
+  searchInput.focus();
 });
 
 radiusInput.addEventListener("input", () => {
@@ -428,8 +629,10 @@ btnGps.addEventListener("click", locateAndSearch);
 
 btnResetCenter.addEventListener("click", () => {
   const r = Number(radiusInput.value) > 0 ? Number(radiusInput.value) : DEFAULT_RADIUS_M;
-  coordInput.value = `${DEFAULT_LAT.toFixed(6)}, ${DEFAULT_LON.toFixed(6)}`;
+  searchInput.value = `${DEFAULT_LAT.toFixed(6)}, ${DEFAULT_LON.toFixed(6)}`;
+  updateClearButton();
   hidePoleCard();
+  hideSearchResults();
   currentPoles = [];
   poleLayerGroup.clearLayers();
   updateCenterVisual(DEFAULT_LAT, DEFAULT_LON, r, true);
@@ -438,10 +641,12 @@ btnResetCenter.addEventListener("click", () => {
 
 map.on("click", (e) => {
   hidePoleCard();
+  hideSearchResults();
   const lat = Number(e.latlng.lat.toFixed(6));
   const lon = Number(e.latlng.lng.toFixed(6));
   const r = Number(radiusInput.value) > 0 ? Number(radiusInput.value) : DEFAULT_RADIUS_M;
-  coordInput.value = `${lat.toFixed(6)}, ${lon.toFixed(6)}`;
+  searchInput.value = `${lat.toFixed(6)}, ${lon.toFixed(6)}`;
+  updateClearButton();
   currentPoles = [];
   poleLayerGroup.clearLayers();
   updateCenterVisual(lat, lon, r, false);
